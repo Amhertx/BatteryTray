@@ -500,11 +500,19 @@ class Panel:
         y = 318
         pen.line(self.PAD, y, self.W - self.PAD, y, p.divider)
         on = bool(self.cfg.get("low_battery_alert", True))
+        full = bool(self.cfg.get("full_charge_alert", True))
         th = int(self.cfg.get("low_battery_threshold", 20))
-        color = p.sub if on else p.faint
+        color = p.sub if (on or full) else p.faint
+        if on and full:
+            label = f"低电提醒 {th}% · 充满提醒"
+        elif on:
+            label = f"低电提醒 {th}%"
+        elif full:
+            label = "低电提醒已关闭 · 充满提醒"
+        else:
+            label = "提醒已关闭"
         pen.glyph("bell", color, self.PAD + 7, y + 21, 12, 1.6)
-        pen.text(self.PAD + 17, y + 21, f"低电提醒 {th}%" if on else "低电提醒已关闭",
-                 11, color, anchor="lm")
+        pen.text(self.PAD + 17, y + 21, label, 11, color, anchor="lm")
 
         self._hit(self.W - self.PAD - 62, y + 6, self.W - self.PAD, y + 36, self._refresh_all)
         pen.text(self.W - self.PAD, y + 21, "立即刷新", 11, p.accent, anchor="rm", bold=True)

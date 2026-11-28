@@ -158,10 +158,76 @@ def test_alert_fanout() -> None:
     check("缓存值不触发低电提醒", sum(len(i.sent) for i in ctrl._icons) == 0)
 
 
+def test_full_charge() -> None:
+    print("\n[4] 充满电提醒")
+    cfg = dict(DEFAULTS)
+    cfg.update(display_mode="multi", full_charge_alert=True)
+    ctrl = TrayController(service=None, cfg=cfg, panel=None, root=StubRoot())
+    keys = [d["key"] for d in DEVICES]
+    ctrl._icons = [StubIcon(k) for k in keys]
+
+    def mk(key, pct, charging):
+        return Reading(key=key, name=dict((d["key"], d["name"]) for d in DEVICES)[key],
+                       short=key, percent=pct, charging=charging, status="ok",
+                       seen_at=time.time())
+
+    def sent():
+        return sum(len(i.sent) for i in ctrl._icons)
+
+    # 装程序时就已经 100% 在充：不打扰
+    ctrl._check_full_charge([mk(keys[0], 100, True)])
+    check("启动时就已满不弹", sent() == 0, str(ctrl._icons[0].sent))
+
+    # 85% 充电 → 100%：弹一次
+    ctrl._check_full_charge([mk(keys[0], 85, True)])
+    ctrl._check_full_charge([mk(keys[0], 99, True)])
+    ctrl._check_full_charge([mk(keys[0], 100, True)])
+    check("充满弹一条", sent() == 1, str(ctrl._icons[0].sent))
+    check("标题是「已充满」", "已充满" in ctrl._icons[0].sent[0], ctrl._icons[0].sent[0])
+
+    # 一直插着 100%：不重复骚扰
+    ctrl._check_full_charge([mk(keys[0], 100, True)])
+    ctrl._check_full_charge([mk(keys[0], 100, True)])
+    check("维持在 100% 不重复弹", sent() == 1)
+
+    # 拔线（100% 未充电）→ 掉到 99 用电 → 再充电
+    ctrl._check_full_charge([mk(keys[0], 100, False)])
+    ctrl._check_full_charge([mk(keys[0], 99, False)])
+    ctrl._check_full_charge([mk(keys[0], 99, True)])
+    ctrl._check_full_charge([mk(keys[0], 100, True)])
+    check("下一轮充电到满能再弹", sent() == 2, f"sent={sent()}")
+
+    # 99/100 抖动：只弹一次
+    ctrl._full_state.clear()
+    ctrl._check_full_charge([mk(keys[1], 98, True)])
+    for pct in (100, 100, 100, 100):
+        ctrl._check_full_charge([mk(keys[1], pct, True)])
+    check("抖动时不重复", len(ctrl._icons[1].sent) == 1, str(ctrl._icons[1].sent))
+
+    # 多台同时充满：各走各的图标
+    ctrl._full_state.clear()
+    for icon in ctrl._icons:
+        icon.sent.clear()
+    ctrl._check_full_charge([mk(k, 90, True) for k in keys])
+    ctrl._check_full_charge([mk(k, 100, True) for k in keys])
+    check("三台同时充满各弹一条", [len(i.sent) for i in ctrl._icons] == [1, 1, 1],
+          str([i.sent for i in ctrl._icons]))
+
+    # 关掉开关就不弹
+    cfg["full_charge_alert"] = False
+    ctrl._full_state.clear()
+    for icon in ctrl._icons:
+        icon.sent.clear()
+    ctrl._check_full_charge([mk(k, 90, True) for k in keys])
+    ctrl._check_full_charge([mk(k, 100, True) for k in keys])
+    check("关闭后不弹", sent() == 0)
+
+
 def main() -> None:
     test_cache_file()
     test_seed()
     test_alert_fanout()
+    test_full_charge()
     print("\n结果：" + ("全部通过" if not fails else f"{len(fails)} 项失败 -> {fails}"))
     sys.exit(1 if fails else 0)
 

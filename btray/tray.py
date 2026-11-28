@@ -68,6 +68,7 @@ class TrayController:
         self._lock = threading.Lock()
         self._pending_refresh = False
         self._alerted: dict[str, bool] = {}
+        self._full_state: dict[str, str] = {}   # 每台设备的充满提醒状态：armed / done
         self._anim_job = None
         self._anim_t0 = time.time()
 
@@ -133,6 +134,10 @@ class TrayController:
     def threshold(self) -> int:
         return int(self.cfg.get("low_battery_threshold", 20))
 
+    @property
+    def full_alert_enabled(self) -> bool:
+        return bool(self.cfg.get("full_charge_alert", True))
+
     def _readings(self) -> dict:
         return {r.key: r for r in self.service.snapshot()}
 
@@ -183,6 +188,8 @@ class TrayController:
                      checked=lambda _i: not self.alert_enabled, radio=True),
                 *threshold_items,
             )),
+            Item("充满提醒", self._act(self._toggle_full_alert),
+                 checked=lambda _i: self.full_alert_enabled),
             Item("开机自启", self._act(self._toggle_autostart),
                  checked=lambda _i: is_autostart()),
             Menu.SEPARATOR,
@@ -229,6 +236,17 @@ class TrayController:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _toggle_full_alert(self) -> None:
+        self.cfg["full_charge_alert"] = not self.full_alert_enabled
+        save(self.cfg)
+        if self.full_alert_enabled:
+            self._full_state.clear()   # 重新打开时按当前状态重新武装
+        for icon in self._icons:
+            try:
+                icon.update_menu()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _toggle_autostart(self) -> None:
         try:
             set_autostart(not is_autostart())
@@ -252,7 +270,7 @@ class TrayController:
         self.service.stop()
         self._on_ui(self.root.quit)
 
-    # ---------- 低电量提醒 ----------
+    # ---------- 通知 ----------
     def _icon_for(self, key: str | None):
         """某台设备对应的托盘图标；单图标模式下只有一个通道。"""
         if not self._icons:
@@ -278,6 +296,20 @@ class TrayController:
             except Exception:  # noqa: BLE001
                 continue
 
+    def _emit(self, items, title_fn, msg_fn, summary: str, tail: str) -> None:
+        """把同一轮的多条通知发出去。
+
+        多图标模式：每台走自己的图标，并错开 0.6 秒，让 Windows 一条条排队展示；
+        单图标模式只有一个通道，连发会互相顶掉，所以并成一条汇总。
+        """
+        if self.mode == "multi":
+            for i, r in enumerate(items):
+                self.root.after(i * 600, lambda r=r: self._notify(title_fn(r), msg_fn(r), r.key))
+        else:
+            names = "、".join(f"{r.name} {r.percent}%" for r in items)
+            self._notify(summary, f"{names}，{tail}")
+
+    # ---------- 低电量提醒 ----------
     def _check_low_battery(self, readings) -> None:
         if not self.alert_enabled:
             return
@@ -300,17 +332,45 @@ class TrayController:
                 # 回升到阈值以上一定幅度才重新武装，防止在临界点反复弹
                 self._alerted.pop(r.key, None)
 
-        if not fresh:
+        if fresh:
+            self._emit(fresh,
+                       lambda r: f"{r.name} 电量偏低",
+                       lambda r: f"剩余 {r.percent}%，建议尽快充电。",
+                       "设备电量偏低", "建议尽快充电")
+
+    # ---------- 充满提醒 ----------
+    def _check_full_charge(self, readings) -> None:
+        """从「低于 100% 正在充」走到 100% 才提醒。
+
+        每台记一个状态：None（没在充/没数据）→ armed（正在充且未满）→ done（已提醒）。
+        这样 100% 上拔线又插回去、或者充电时电量在 99/100 之间抖动，都不会反复弹。
+        程序启动时设备已经 100% 在充，算「本次没看到它充满」，直接标 done 不打扰。
+        """
+        if not self.full_alert_enabled:
             return
-        if self.mode == "multi":
-            # 每台走自己的图标，再错开 0.6 秒，让 Windows 一条条排队展示
-            for i, r in enumerate(fresh):
-                self.root.after(i * 600, lambda r=r: self._notify(
-                    f"{r.name} 电量偏低", f"剩余 {r.percent}%，建议尽快充电。", r.key))
-        else:
-            # 单图标只有一个通知通道，多台并成一条，否则互相顶掉
-            detail = "、".join(f"{r.name} {r.percent}%" for r in fresh)
-            self._notify("设备电量偏低", f"{detail}，建议尽快充电。")
+        done = []
+        for r in readings:
+            if r.status != "ok" or r.percent is None or r.is_cached:
+                self._full_state.pop(r.key, None)
+                continue
+            pct = int(r.percent)
+            state = self._full_state.get(r.key)
+            if pct >= 100:
+                if state == "armed":
+                    self._full_state[r.key] = "done"
+                    done.append(r)
+                elif state is None and r.charging:
+                    self._full_state[r.key] = "done"
+            elif r.charging:
+                self._full_state[r.key] = "armed"
+            else:
+                self._full_state.pop(r.key, None)   # 掉到 100 以下又没充电，下次重来
+
+        if done:
+            self._emit(done,
+                       lambda r: f"{r.name} 已充满",
+                       lambda r: "电量 100%，可以拔线了。",
+                       "设备已充满", "可以拔线了")
 
     # ---------- 供面板调用 ----------
     def autostart_enabled(self) -> bool:
@@ -395,4 +455,5 @@ class TrayController:
             except Exception:  # noqa: BLE001
                 pass
         self._check_low_battery(self.service.snapshot())
+        self._check_full_charge(self.service.snapshot())
         self._start_anim()
