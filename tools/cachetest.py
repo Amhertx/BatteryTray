@@ -254,12 +254,67 @@ def test_retry_schedule() -> None:
           svc._next_delay("sony_h9", "ok", now) == svc.interval)
 
 
+class StubDevice:
+    """只有 dev 与 poll() 的假 provider，用于验证突降防护。"""
+
+    def __init__(self, key: str):
+        self.dev = {"key": key, "name": "假设备", "short": "X"}
+        self.queue: list[Reading] = []
+        self.polls = 0
+
+    def poll(self) -> Reading:
+        self.polls += 1
+        if self.queue:
+            return self.queue.pop(0)
+        return Reading(key=self.dev["key"], name="假设备", short="X", status="error")
+
+
+def test_drop_guard() -> None:
+    print("\n[6] 突降 / 空帧防护")
+    svc = BatteryService(dict(DEFAULTS))
+    dev = StubDevice("razer_dav3")
+    svc._last_pct["razer_dav3"] = 92
+
+    def reading(pct, status="ok"):
+        return Reading(key="razer_dav3", name="假设备", short="X", percent=pct,
+                       status=status, seen_at=time.time())
+
+    # 92% → 3%：复读得到 90%，判为异常，沿用旧值
+    dev.queue = [reading(90)]
+    out = svc._guard_drop(dev, reading(3))
+    check("异常突降被复读否掉", out.status == "sleep" and out.percent == 92,
+          f"{out.status} {out.percent}")
+    check("确实重读了一次", dev.polls == 1, str(dev.polls))
+
+    # 92% → 3% 且复读也是 2%：认了，说明真的没电了
+    dev.queue = [reading(2)]
+    out = svc._guard_drop(dev, reading(3))
+    check("两次都低就承认掉电", out.status == "ok" and out.percent == 2,
+          f"{out.status} {out.percent}")
+
+    # 正常下降（92 → 60）不复读
+    dev.queue = []
+    out = svc._guard_drop(dev, reading(60))
+    check("正常下降不触发复读", out.percent == 60 and dev.polls == 2, str(dev.polls))
+
+    # 首次运行没有基准时不拦
+    svc._last_pct.pop("razer_dav3")
+    out = svc._guard_drop(dev, reading(3))
+    check("没有历史值时不拦", out.percent == 3)
+
+    # 读不到时也不拦（本来就不是 ok）
+    svc._last_pct["razer_dav3"] = 92
+    out = svc._guard_drop(dev, reading(None, status="sleep"))
+    check("非 ok 读数不参与比对", out.status == "sleep")
+
+
 def main() -> None:
     test_cache_file()
     test_seed()
     test_alert_fanout()
     test_full_charge()
     test_retry_schedule()
+    test_drop_guard()
     print("\n结果：" + ("全部通过" if not fails else f"{len(fails)} 项失败 -> {fails}"))
     sys.exit(1 if fails else 0)
 

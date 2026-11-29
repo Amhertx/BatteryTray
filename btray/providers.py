@@ -11,7 +11,7 @@ import time
 
 import hid
 
-from .config import DEVICES
+from .config import AUDIT, DEVICES
 from .hidio import ReadOnlyHid
 from .model import Reading
 
@@ -153,8 +153,14 @@ class RazerProvider(BaseProvider):
 
         idx = int(self.cfg.get("razer_level_byte", 10))
         raw = resp[idx]
+        if raw == 0:
+            # 刚唤醒 / 刚插线时接收器会回一个「状态成功但载荷全 0」的空帧。
+            # 真掉到 0% 的鼠标已经断电，根本答不出来，所以 0 一定不是电量。
+            AUDIT.write("NOTE", "razer 电量为 0，判为未就绪（空帧）")
+            return self.reading(status="sleep", detail="刚唤醒，还没读到电量")
         percent = round(raw * 100 / 255)
         detail = "" if self._crc_ok(resp) else "CRC 异常"
+        AUDIT.write("RX", f"razer cmd=0x80 level=0x{raw:02X} -> {percent}%")
         return self.reading(percent=percent, charging=charging, status="ok", detail=detail)
 
 

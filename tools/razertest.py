@@ -109,6 +109,12 @@ def main() -> None:
         check("读不到充电状态时为 None", r.status == "ok" and r.charging is None,
               f"{r.status} charging={r.charging}")
         check("255 换算成 100%", r.percent == 100, str(r.percent))
+
+        print("\n[6] 空帧：状态成功但电量字节是 0")
+        r = run([info(0x00B7)], {"path-00B7": {(0x07, 0x80): frame(0x02, level=0x00),
+                                              (0x07, 0x84): frame(0x02, charging=0x01)}})
+        check("0 不当成电量，判为未就绪", r.status == "sleep" and r.percent is None,
+              f"{r.status} {r.percent}")
     finally:
         providers_mod.hid.enumerate = real_enumerate
         providers_mod.ReadOnlyHid = real_hid

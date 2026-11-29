@@ -5,7 +5,7 @@ import threading
 import time
 
 from .cache import seen
-from .config import DEVICES
+from .config import AUDIT, DEVICES
 from .history import history
 from .model import Reading
 from .providers import build_providers
@@ -20,6 +20,10 @@ WARMUP_SECONDS = 180
 WARMUP_RETRY = 15
 FIRST_POLL_DELAY = 2.5
 
+# 一轮之间不可能掉这么多点（30 分钟最多掉几个点）。超了就复读一次确认，
+# 是空帧/错帧就沿用旧值 —— 否则一次读错就会弹「电量 0%」的假警报。
+DROP_SUSPECT = 40
+
 
 class BatteryService:
     def __init__(self, cfg: dict):
@@ -32,6 +36,13 @@ class BatteryService:
         self._fails: dict[str, int] = {d["key"]: 0 for d in DEVICES}
         self._next_due: dict[str, float] = {d["key"]: 0.0 for d in DEVICES}
         self._seen_ok: set[str] = set()     # 本次运行里成功读到过电量的设备
+        self._last_pct: dict[str, int] = {}  # 最近一次确认过的电量，用于识别突降
+        self._last_seen: dict[str, float] = {}
+        # 从缓存带入上次已知电量：开机第一轮最容易读到空帧，有旧值才能比对出异常
+        for key, reading in self._readings.items():
+            if reading.percent is not None and reading.seen_at > 0:
+                self._last_pct[key] = int(reading.percent)
+                self._last_seen[key] = reading.seen_at
         self._started_at: float = time.time()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -131,26 +142,48 @@ class BatteryService:
         factor = min(2 ** min(self._fails.get(key, 1) - 1, 2), 3)
         return float(self.interval * factor)
 
+    def _poll_quiet(self, provider) -> Reading:
+        """再读一次，异常一律折成 error，不影响主流程。"""
+        try:
+            return provider.poll()
+        except Exception as exc:  # noqa: BLE001
+            return Reading(key=provider.dev["key"], name=provider.dev["name"],
+                           short=provider.dev["short"], status="error",
+                           detail=str(exc)[:80])
+
+    def _guard_drop(self, provider, reading: Reading) -> Reading:
+        """设备不可能一轮掉 40 个点：多半是空帧/错帧，复读一次再定。"""
+        key = provider.dev["key"]
+        prev_pct = self._last_pct.get(key)
+        if (reading.status != "ok" or reading.percent is None or prev_pct is None
+                or prev_pct < 20 or reading.percent > prev_pct - DROP_SUSPECT):
+            return reading
+
+        again = self._poll_quiet(provider)
+        if (again.status == "ok" and again.percent is not None
+                and again.percent <= prev_pct - DROP_SUSPECT):
+            return again      # 两次都这么低，认了
+
+        AUDIT.write("NOTE", f"{key} 电量 {prev_pct}% -> {reading.percent}% 判为异常读数，沿用旧值")
+        return Reading(key=key, name=provider.dev["name"], short=provider.dev["short"],
+                       status="sleep", detail="读数异常，已忽略", percent=prev_pct,
+                       seen_at=self._last_seen.get(key, 0.0),
+                       charged_days=reading.charged_days)
+
     def poll_once(self) -> None:
         now = time.time()
         for provider in self._providers:
             key = provider.dev["key"]
             if self._next_due.get(key, 0) > now:
                 continue
-            try:
-                reading = provider.poll()
-            except Exception as exc:  # noqa: BLE001
-                reading = Reading(
-                    key=key,
-                    name=provider.dev["name"],
-                    short=provider.dev["short"],
-                    status="error",
-                    detail=str(exc)[:80],
-                )
+            reading = self._poll_quiet(provider)
+            reading = self._guard_drop(provider, reading)
 
             if reading.status == "ok":
                 self._fails[key] = 0
                 self._seen_ok.add(key)
+                self._last_pct[key] = reading.percent
+                self._last_seen[key] = now
             elif reading.status in ("sleep", "pending", "offline"):
                 # 休眠（键鼠睡着）、待探测（耳机没开机）、离线（接收器不在）
                 # 都是「现在读不到」，不是故障，不能指数退避
