@@ -17,9 +17,12 @@ import hid
 from .config import AUDIT
 
 # 雷蛇只读查询：(command_class, command_id)
+# 0x80 = GET_BATTERY_LEVEL，0x84 = GET_CHARGING_STATUS（都是「查询」，不是设置）。
+# 以前误把 0x81 当充电查询，其实 0x81 是 GET_LOW_BATTERY（读低电阈值），
+# 所以插线时充电状态一直是错的 —— 详见 docs/PROTOCOL.md。
 ALLOWED_QUERIES = {
     (0x07, 0x80),  # get battery level
-    (0x07, 0x81),  # get charging status
+    (0x07, 0x84),  # get charging status
 }
 
 BLOCKED_QUERIES = {

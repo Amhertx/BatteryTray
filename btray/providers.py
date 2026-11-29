@@ -1,7 +1,7 @@
 """各厂商电量 Provider。
 
 所有 Provider 只做读取：
-- 雷蛇：白名单内的两条只读查询（0x07/0x80 电量、0x07/0x81 充电状态）
+- 雷蛇：白名单内的两条只读查询（0x07/0x80 电量、0x07/0x84 充电状态），会按 VID 枚举所有 PID
 - 狼蛛：白名单内的单条查询帧（0x13/0x4A 读电量 + 充电状态）
 - 索尼：白名单内的只读查询帧（0x41/0x04 读电量 + 充电状态），与 INZONE Hub 共存
 """
@@ -46,10 +46,20 @@ class BaseProvider:
 
 
 class RazerProvider(BaseProvider):
-    """雷蛇 DeathAdder V3 Pro：91 字节 feature report（report id + 90 字节报文）。"""
+    """雷蛇 DeathAdder V3 Pro：91 字节 feature report（report id + 90 字节报文）。
+
+    同一只鼠标会随连接方式换 PID：
+        0x00B7 / 0x00C3  2.4G 接收器（平时走这条）
+        0x00B6 / 0x00C2  插线（有线模式）
+    插上线后鼠标从 2.4G 掉线，接收器只剩一个「未就绪(0x04)」的空壳，
+    所以不能写死 PID —— 按 VID 枚举所有鼠标接口，逐个试只读查询，谁答应用谁。
+
+    命令：0x07/0x80 读电量（args[1]），0x07/0x84 读充电状态（args[1]==1 表示在充）。
+    """
 
     provider_id = "razer"
     REPORT_LEN = 91
+    KNOWN_PIDS = (0x00B7, 0x00B6, 0x00C3, 0x00C2)
 
     @classmethod
     def build_query(cls, cmd_class: int, cmd_id: int, data_size: int = 0x02) -> bytes:
@@ -90,35 +100,55 @@ class RazerProvider(BaseProvider):
             time.sleep(0.12 * (attempt + 1))
         return last
 
+    def candidates(self) -> list[dict]:
+        """按 VID 枚举所有 PID 的鼠标接口；配置里的 PID（接收器）排最前。"""
+        infos = list(hid.enumerate(self.dev["vid"], 0))
+        mouse = [i for i in infos
+                 if i["interface_number"] == 0
+                 and i["usage_page"] == 0x0001 and i["usage"] == 0x0002]
+        if not mouse:   # 个别平台 interface_number 报 -1，退回只按 usage 认
+            mouse = [i for i in infos
+                     if i["usage_page"] == 0x0001 and i["usage"] == 0x0002]
+        want = self.dev.get("pid")
+        return sorted(mouse, key=lambda i: 0 if i["product_id"] == want else 1)
+
     def poll(self) -> Reading:
-        infos = self.collections()
-        if not infos:
+        cands = self.candidates()
+        if not cands:
             return self.reading(status="offline", detail="接收器未连接")
 
-        info = self.pick(infos, 0, 0x0001, 0x0002) or self.pick(infos, 0)
-        if not info:
-            return self.reading(status="pending", detail="未找到控制接口")
-
-        try:
-            with ReadOnlyHid(info["path"], "razer") as h:
-                resp = self._ask(h, 0x07, 0x80)
-                charging = None
-                if len(resp) > 10 and resp[1] == 0x02:
-                    chg = self._ask(h, 0x07, 0x81, tries=2)
-                    if len(chg) > 10 and chg[1] == 0x02:
-                        charging = chg[10] == 0x01
-        except OSError:
-            return self.reading(status="sleep", detail="无响应，可能休眠")
-        except Exception as exc:  # noqa: BLE001
-            return self.reading(status="error", detail=str(exc)[:60])
+        resp = b""
+        charging = None
+        not_ready = 0
+        errors: list[str] = []
+        for info in cands:
+            try:
+                with ReadOnlyHid(info["path"], "razer") as h:
+                    resp = self._ask(h, 0x07, 0x80)
+                    if len(resp) > 1 and resp[1] == 0x02:
+                        chg = self._ask(h, 0x07, 0x84, tries=2)
+                        if len(chg) > 10 and chg[1] == 0x02:
+                            charging = chg[10] == 0x01
+                        break
+                    if len(resp) > 1 and resp[1] == 0x04:
+                        not_ready += 1      # 这条通道上没鼠标（插线时接收器就是这样）
+                    else:
+                        errors.append(f"0x{resp[1]:02X}" if len(resp) > 1 else "空响应")
+            except OSError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc)[:40])
+                continue
+        else:
+            # 所有通道都没给出电量
+            if not_ready:
+                # 接收器在、鼠标不在：插线/休眠/关机。走 5 分钟短间隔重试。
+                return self.reading(status="sleep", detail="设备未响应，可能已休眠或已插线")
+            return self.reading(status="error", detail=(errors[0] if errors else "无响应"))
 
         if len(resp) < 12:
             return self.reading(status="error", detail="响应过短")
         if resp[1] != 0x02:
-            # 0x04 = 设备未就绪：2.4G 鼠标闲置进休眠时接收器会回这个码，
-            # 归到 sleep 走 5 分钟短间隔重试，比当故障做指数退避更合理。
-            if resp[1] == 0x04:
-                return self.reading(status="sleep", detail="设备未响应，可能已休眠")
             return self.reading(status="error", detail=f"设备返回状态 0x{resp[1]:02X}")
 
         idx = int(self.cfg.get("razer_level_byte", 10))

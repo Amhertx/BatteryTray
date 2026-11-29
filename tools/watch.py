@@ -218,24 +218,27 @@ def query_sony(seconds: int = 3) -> None:
 
 def watch_razer(seconds: int) -> None:
     from btray.providers import RazerProvider
+    from btray.config import DEVICES, DEFAULTS
 
-    target = None
-    for info in hid.enumerate(0x1532, 0x00B7):
-        if info["interface_number"] == 0 and info["usage"] == 0x0002:
-            target = info
-            break
-    if not target:
-        print("未找到雷蛇控制接口")
+    # 用 provider 的候选逻辑：插线时鼠标会换成有线 PID，写死 0x00B7 是看不到的
+    provider = RazerProvider(DEVICES[1], dict(DEFAULTS))
+    cands = provider.candidates()
+    if not cands:
+        print("未找到雷蛇鼠标接口（接收器与有线通道都没有）")
         return
+    for info in cands:
+        print(f"  候选 PID=0x{info['product_id']:04X} path={info['path']}")
 
+    target = cands[0]
     dev = hid.device()
     dev.open_path(target["path"])
-    print(f"雷蛇采样 {seconds}s（只读 0x07/0x80）")
+    print(f"雷蛇采样 {seconds}s（只读 0x07/0x80 电量、0x07/0x84 充电）")
     for _ in range(seconds):
-        dev.send_feature_report(RazerProvider.build_query(0x07, 0x80))
-        time.sleep(0.08)
-        r = bytes(dev.get_feature_report(0x00, 91))
-        print(f"  status=0x{r[1]:02X} args={r[9]:02X} {r[10]:02X} {r[11]:02X}")
+        for cls, cid in ((0x07, 0x80), (0x07, 0x84)):
+            dev.send_feature_report(RazerProvider.build_query(cls, cid))
+            time.sleep(0.08)
+            r = bytes(dev.get_feature_report(0x00, 91))
+            print(f"  {cls:02X}/{cid:02X} status=0x{r[1]:02X} args={r[9]:02X} {r[10]:02X} {r[11]:02X}")
         time.sleep(1)
     dev.close()
 
