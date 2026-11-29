@@ -223,11 +223,43 @@ def test_full_charge() -> None:
     check("关闭后不弹", sent() == 0)
 
 
+def test_retry_schedule() -> None:
+    print("\n[5] 开机预热的重试节奏")
+    from btray.service import SLEEP_RETRY, WARMUP_RETRY
+
+    svc = BatteryService(dict(DEFAULTS))
+    now = time.time()
+
+    svc._started_at = now - 5          # 刚启动 5 秒
+    check("预热期未读到的设备 15 秒后再试",
+          svc._next_delay("sony_h9", "offline", now) == WARMUP_RETRY,
+          str(svc._next_delay("sony_h9", "offline", now)))
+
+    svc._seen_ok.add("aula_f87")
+    check("已读到过的设备按正常节奏",
+          svc._next_delay("aula_f87", "sleep", now) == SLEEP_RETRY)
+
+    svc._started_at = now - 600        # 预热结束
+    check("预热结束后离线也是 5 分钟",
+          svc._next_delay("sony_h9", "offline", now) == SLEEP_RETRY)
+
+    svc._fails["razer_dav3"] = 1
+    check("真异常按一个间隔退避",
+          svc._next_delay("razer_dav3", "error", now) == svc.interval)
+    svc._fails["razer_dav3"] = 3
+    check("连续异常最多 3 倍间隔",
+          svc._next_delay("razer_dav3", "error", now) == 3 * svc.interval)
+
+    check("读到电量就等一个正常间隔",
+          svc._next_delay("sony_h9", "ok", now) == svc.interval)
+
+
 def main() -> None:
     test_cache_file()
     test_seed()
     test_alert_fanout()
     test_full_charge()
+    test_retry_schedule()
     print("\n结果：" + ("全部通过" if not fails else f"{len(fails)} 项失败 -> {fails}"))
     sys.exit(1 if fails else 0)
 

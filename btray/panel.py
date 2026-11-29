@@ -228,6 +228,13 @@ class Panel:
         self._hover = -1
         self._hover_btn = None
 
+        # 面板一打开就该有新数：数据超过 60 秒就顺手催一轮采集（后台线程，不挡动画）
+        try:
+            if time.time() - (self.service.last_update or 0) > 60:
+                self.service.refresh_now()
+        except Exception:  # noqa: BLE001
+            pass
+
         x, y = self._target()
         self._draw()
         self.win.attributes("-alpha", 0.0)
@@ -397,8 +404,14 @@ class Panel:
                 else f"{online}/{len(readings)} 台在线")
         if charging:
             head += f" · {charging} 台充电中"
-        stamp = time.strftime("%H:%M", time.localtime(self.service.last_update or time.time()))
-        pen.text(16, 32, f"{head} · {stamp} 更新", 11, p.sub)
+        cached = [r for r in readings if r.is_cached]
+        if cached:
+            # 全是旧值时别写「xx:xx 更新」，那会被当成刚读过 —— 直接说多久之前的读数
+            oldest = min(cached, key=lambda r: r.seen_at)
+            pen.text(16, 32, f"{head} · 上次读数 {oldest.age_text}", 11, p.sub)
+        else:
+            stamp = time.strftime("%H:%M", time.localtime(self.service.last_update or time.time()))
+            pen.text(16, 32, f"{head} · {stamp} 更新", 11, p.sub)
 
         self._draw_header_btns(pen)
 

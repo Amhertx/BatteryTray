@@ -13,6 +13,13 @@ from .providers import build_providers
 # 休眠 / 待探测状态的固定重试间隔（秒）
 SLEEP_RETRY = 300
 
+# 刚启动的这段时间里，还没读到过的设备催得勤一些（秒）：
+# 开机自启时设备还在上电/枚举，键鼠也没被碰过，第一轮几乎必然失败。
+# 如果直接按 5 分钟 / 30 分钟的节奏退避，用户开机后要盯着「上次读数」等很久。
+WARMUP_SECONDS = 180
+WARMUP_RETRY = 15
+FIRST_POLL_DELAY = 2.5
+
 
 class BatteryService:
     def __init__(self, cfg: dict):
@@ -24,6 +31,8 @@ class BatteryService:
         }
         self._fails: dict[str, int] = {d["key"]: 0 for d in DEVICES}
         self._next_due: dict[str, float] = {d["key"]: 0.0 for d in DEVICES}
+        self._seen_ok: set[str] = set()     # 本次运行里成功读到过电量的设备
+        self._started_at: float = time.time()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -95,6 +104,10 @@ class BatteryService:
         return max(1.0, min(float(self.interval), min(dues)))
 
     def _loop(self) -> None:
+        # 开机自启时设备和 HID 栈都还在就位中，等两秒再读第一轮，
+        # 免得第一轮必然失败、然后进退避节奏
+        if self._stop.wait(FIRST_POLL_DELAY):
+            return
         self.poll_once()
         while not self._stop.is_set():
             self._wake.wait(self._next_wait())
@@ -102,6 +115,21 @@ class BatteryService:
             if self._stop.is_set():
                 break
             self.poll_once()
+
+    def _next_delay(self, key: str, status: str, now: float) -> float:
+        """这台设备下次隔多久再试。"""
+        if status == "ok":
+            return float(self.interval)
+        # 预热期只针对「本次运行还没读到过」的设备：已经正常工作的按原节奏走
+        if key not in self._seen_ok and now - self._started_at < WARMUP_SECONDS:
+            return float(WARMUP_RETRY)
+        if status in ("sleep", "pending", "offline"):
+            # offline 也给 5 分钟：耳机没开机是常态，枚举一次几乎不花时间，
+            # 开完机打开耳机不该等半小时才被认出来
+            return float(SLEEP_RETRY)
+        # 真异常才指数退避，最多 3 倍间隔，避免对故障设备反复开句柄
+        factor = min(2 ** min(self._fails.get(key, 1) - 1, 2), 3)
+        return float(self.interval * factor)
 
     def poll_once(self) -> None:
         now = time.time()
@@ -122,18 +150,14 @@ class BatteryService:
 
             if reading.status == "ok":
                 self._fails[key] = 0
-                self._next_due[key] = now + self.interval
-            elif reading.status in ("sleep", "pending"):
-                # 休眠（键鼠睡着）和待探测（耳机没开机）都是「临时不可读」，
-                # 不能按故障做指数退避，否则会卡一小时不更新。固定短间隔重试即可，
-                # 这类重试只是开一次共享句柄 + 一条查询帧，开销可忽略。
+                self._seen_ok.add(key)
+            elif reading.status in ("sleep", "pending", "offline"):
+                # 休眠（键鼠睡着）、待探测（耳机没开机）、离线（接收器不在）
+                # 都是「现在读不到」，不是故障，不能指数退避
                 self._fails[key] = 0
-                self._next_due[key] = now + SLEEP_RETRY
             else:
                 self._fails[key] = self._fails.get(key, 0) + 1
-                # 真异常才指数退避，最多 3 倍间隔，避免对故障设备反复开句柄
-                factor = min(2 ** min(self._fails[key] - 1, 2), 3)
-                self._next_due[key] = now + self.interval * factor
+            self._next_due[key] = now + self._next_delay(key, reading.status, now)
 
             # 顺手记一笔充电日期，用于「N 天前充过」；同一天只落盘一次
             if reading.status == "ok" and reading.charging:
